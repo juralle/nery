@@ -1,0 +1,55 @@
+[package]
+name = "nery"
+version = "0.1.0"
+description = "Your offline memory assistant: search your screen and audio history, fully local."
+authors = ["Juriste Alle"]
+license = "GPL-3.0-only"
+repository = "https://github.com/juralle/nery"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "nery_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+walkdir = "2.5"
+image = "0.25"
+reqwest = { version = "0.12", features = ["json",] }
+tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+rusty-tesseract = "1.1.10"
+tauri-plugin-dialog = "2"
+chrono = "0.4"
+xcap = "0.0.14"
+sha2 = "0.10"   
+cpal = "0.15"
+whisper-rs = "0.15"
+active-win-pos-rs = "0.9"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-global-shortcut = "2"
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 3
