@@ -1,0 +1,22 @@
+node_modules/
+dist/
+.vscode/
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/schemas
+
+# Big bundled binaries and models: never commit
+src-tauri/binaries/
+*.gguf
+*.bin
+*.part
+
+# Anything personal
+*.db
+captures/
