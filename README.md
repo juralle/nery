@@ -6,13 +6,15 @@ Nery is your computer's memory. Run him in the background and he remembers what 
 
 Yes. While Nery runs in the background:
 
-- **He knows what you're seeing** (screen capture + OCR)
-- **He knows what you're listening to** (system audio)
-- **He knows what you're saying** (microphone)
+- **He knows what you're seeing** (screen capture + OCR + app, window and URL metadata)
+- **He knows what you're listening to** (system audio, grouped into meetings)
+- **He knows what you're saying** (microphone, with per-sentence timestamps)
 
 ## So basically he is spying on me? What if my data leaks?
 
 Nery is **offline and local**. All capture, OCR, speech-to-text and AI run on your own computer. After a one-time download of the AI models, nothing is sent anywhere.
+
+Sensitive text (passwords, API keys, tokens, private keys, Luhn-valid card numbers) is masked before text is stored. The screenshots themselves are not edited.
 
 Your data is stored **unencrypted** in `%LOCALAPPDATA%\com.synapse.nery`, so anyone with access to your PC can read it. Use the privacy list in Settings to pause capture for sensitive apps, and the auto-delete setting to limit what is kept.
 
@@ -21,8 +23,11 @@ Your data is stored **unencrypted** in `%LOCALAPPDATA%\com.synapse.nery`, so any
 ## What you can do
 
 - Search your screen history by text, or describe it: "an article about solar panels"
-- Browse captures as a gallery or a timeline
-- Listen back to saved audio and read or edit transcripts
+- Filter by time phrases like "yesterday afternoon", "last week" or "2 hours ago"
+- Ask Nery in plain language and get an answer with clickable citations
+- View hourly and daily recaps with time-per-app, meetings and notes
+- Listen back to saved audio, read or edit transcripts, and click a sentence to seek
+- Group audio into meetings (Zoom, Teams, Meet and similar) with generated titles, summaries and follow-ups
 - Capture multiple monitors, and pause with a hotkey
 - Auto-delete old captures
 
@@ -37,7 +42,7 @@ Your data is stored **unencrypted** in `%LOCALAPPDATA%\com.synapse.nery`, so any
 
 ## Install (Windows)
 
-Download `Nery_0.1.0_x64-setup.exe` from the Releases page and run it.
+Download `Nery_0.2.0_x64-setup.exe` from the Releases page and run it.
 
 - Windows may show "Windows protected your PC". Click **More info → Run anyway**.
 - On first launch Nery downloads its AI models (several GB, one time). After that it works fully offline.
