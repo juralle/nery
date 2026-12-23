@@ -105,3 +105,16 @@ Nery is a commercial application. The UI source code in this repository is provi
 - Open an issue on GitHub: https://github.com/juralle/nery/issues
 - Or email: synapse79@outlook.com
 - Landing page: https://nery-blue.vercel.app/
+
+## Screenshots
+
+### Ask Nery
+![Ask Nery](docs/ask-nery.png)
+
+### Daily recap
+![Daily recap](docs/recap.png)
+
+### Audio transcripts
+![Audio transcript](docs/transcript.png)
+
+Demo video and more details: https://nery-blue.vercel.app/
