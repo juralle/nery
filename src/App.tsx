@@ -9,6 +9,8 @@ import {
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
+import { Markdown } from "./Markdown";
+import { LockGate, SecuritySettings } from "./Lock";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -21,7 +23,18 @@ type Screenshot = {
   filename: string;
   extracted_text: string;
   created_at: number;
-  kind?: "screen" | "audio";
+  kind?: "screen" | "audio" | "summary" | "meeting";
+  app?: string;
+  title?: string;
+  url?: string;
+  end_ts?: number;
+  session_id?: number;
+  snippet?: string;
+  score?: number;
+  segs?: string;
+  source?: string;
+  status?: string;
+  error?: string;
 };
 
 type ModelProgress = {
@@ -75,6 +88,42 @@ const fmtLeft = (secs: number) => {
   return `${Math.max(1, m)}m`;
 };
 
+type AppTime = { app: string; secs: number };
+type NowCtx = {
+  app: string;
+  title: string;
+  url: string;
+  recent_apps: AppTime[];
+  last_lines: string[];
+};
+type SessionRow = {
+  id: number;
+  start_ts: number;
+  end_ts: number;
+  title: string;
+  app: string;
+  is_meeting: boolean;
+  seg_count: number;
+  summary: string;
+};
+type HourRow = {
+  start: number;
+  end: number;
+  text: string;
+  top_apps: AppTime[];
+  active_secs: number;
+};
+type Recap = {
+  day_start: number;
+  day_summary: string;
+  apps: AppTime[];
+  hours: HourRow[];
+  sessions: SessionRow[];
+  captures: number;
+  voice_segments: number;
+};
+type Mode = "search" | "ask" | "recap";
+
 const MAX_ZOOM = 8;
 const CLICK_ZOOM = 2.5;
 
@@ -86,6 +135,11 @@ const RETENTION_OPTIONS = [
 ];
 
 const isAudioHit = (s: Screenshot) => s.kind === "audio";
+const isPending = (s: Screenshot) =>
+  s.kind === "audio" && s.status === "transcribing";
+const isFailed = (s: Screenshot) => s.kind === "audio" && s.status === "failed";
+const PENDING_TEXT = "Transcribing…";
+const FAILED_TEXT = "Transcription failed";
 const keyOf = (s: Screenshot) => `${s.kind ?? "screen"}-${s.id}`;
 const screenIds = (list: Screenshot[]) =>
   list.filter((s) => !isAudioHit(s)).map((s) => s.id);
@@ -118,11 +172,48 @@ function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
   );
 }
 
-function WaveIcon() {
+function WaveIcon({ live }: { live?: boolean }) {
   return (
-    <svg className="wave" viewBox="0 0 24 24" aria-hidden="true">
+    <svg
+      className={`wave${live ? " live" : ""}`}
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
       <path d="M4 10v4M8 6v12M12 3v18M16 8v8M20 11v2" />
     </svg>
+  );
+}
+
+function TranscriptState({
+  shot,
+  onRetry,
+}: {
+  shot: Screenshot;
+  onRetry: (id: number) => void;
+}) {
+  if (isPending(shot))
+    return (
+      <span className="tr-state pending" role="status">
+        <span className="spinner" aria-hidden="true" />
+        {PENDING_TEXT}
+      </span>
+    );
+  if (!isFailed(shot)) return null;
+  return (
+    <span className="tr-state failed" title={shot.error || undefined}>
+      {FAILED_TEXT}
+      <button
+        type="button"
+        className="see-more-btn"
+        onClick={(e) => {
+          e.stopPropagation();
+          onRetry(shot.id);
+        }}
+        onKeyDown={(e) => e.stopPropagation()}
+      >
+        Retry
+      </button>
+    </span>
   );
 }
 
@@ -143,9 +234,40 @@ function Badges({
       {showMonitor && mon !== null && (
         <span className="badge badge-mon">M{mon + 1}</span>
       )}
+      {shot.app && (
+        <span className="badge badge-app" title={shot.title || shot.app}>
+          {shot.app}
+        </span>
+      )}
     </span>
   );
 }
+
+const fmtClock = (sec: number) =>
+  new Date(sec * 1000).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+const fmtDur = (secs: number) => {
+  const m = Math.round(secs / 60);
+  if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  return `${Math.max(1, m)}m`;
+};
+
+const fmtClip = (ms: number) => {
+  const t = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+};
+
+const parseSegs = (raw?: string): [number, number, string][] => {
+  try {
+    const v = JSON.parse(raw || "[]");
+    return Array.isArray(v) ? (v as [number, number, string][]) : [];
+  } catch {
+    return [];
+  }
+};
 
 const fmtDay = (sec: number) =>
   new Date(sec * 1000).toLocaleDateString("sv-SE");
@@ -154,8 +276,6 @@ const fmtBytes = (n: number) =>
   n >= 1024 ** 3
     ? `${(n / 1024 ** 3).toFixed(2)} GB`
     : `${Math.round(n / 1024 ** 2)} MB`;
-
-// PULLLLLLL OLLLAMMMAAAAAAAA ----------
 
 const phaseLabel = (status: string) => {
   if (status.startsWith("pulling manifest")) return "Fetching model info";
@@ -184,7 +304,7 @@ function Thumb({ shot, onOpen }: { shot: Screenshot; onOpen: () => void }) {
       aria-label={`View ${shot.filename}`}
     >
       <img
-        src={convertFileSrc(shot.path.replace(/\\\\/g, "\\"), "asset")}
+        src={convertFileSrc(shot.path.replace(/\\\\/g, "\\"), "nery")}
         alt={shot.filename}
         loading="lazy"
       />
@@ -213,7 +333,6 @@ function TrayPanel() {
   });
   const [busy, setBusy] = useState<"screen" | "audio" | null>(null);
   const [err, setErr] = useState("");
-
   const [floatOn, setFloatOn] = useState(true);
 
   const refresh = () => {
@@ -496,8 +615,6 @@ function FloatPanel() {
   useEffect(() => {
     refresh();
     const t = setInterval(() => {
-      // While the window is hidden, keep the idle clock fresh so it shows
-      // expanded for a few seconds when it comes back.
       if (document.hidden) {
         poke();
         return;
@@ -549,8 +666,6 @@ function FloatPanel() {
     }
   };
 
-  // Dragging only starts once the mouse actually moves, so a plain click on
-  // the orb still counts as a click (the OS drag loop would swallow it).
   const press = useRef<{ x: number; y: number; drag: boolean } | null>(null);
   const onDown = (e: ReactMouseEvent) => {
     if (e.button !== 0) return;
@@ -716,11 +831,502 @@ function FloatPanel() {
   );
 }
 
+const ASK_IDEAS = [
+  "What was I doing in the last hour?",
+  "What did I work on yesterday afternoon?",
+  "What was said in my last meeting?",
+  "Where did I see something about invoices?",
+];
+
+function LiveLine() {
+  const [now, setNow] = useState<NowCtx | null>(null);
+  useEffect(() => {
+    const f = () =>
+      invoke<NowCtx>("get_now")
+        .then(setNow)
+        .catch(() => {});
+    f();
+    const t = setInterval(() => {
+      if (!document.hidden) f();
+    }, 6000);
+    return () => clearInterval(t);
+  }, []);
+  if (!now || !now.app) return null;
+  return (
+    <p className="live-line">
+      <span className="live-dot" aria-hidden="true" />
+      Right now: <b>{now.app}</b>
+      {now.title ? ` · ${now.title}` : ""}
+    </p>
+  );
+}
+
+function AskPanel({
+  locked,
+  onOpen,
+  onNeedLicense,
+}: {
+  locked: boolean;
+  onOpen: (h: Screenshot) => void;
+  onNeedLicense: () => void;
+}) {
+  const [q, setQ] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [sources, setSources] = useState<Screenshot[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const idRef = useRef(0);
+
+  useEffect(() => {
+    const un: Array<() => void> = [];
+    let dead = false;
+    const add = (p: Promise<() => void>) =>
+      p.then((fn) => (dead ? fn() : un.push(fn)));
+    add(
+      listen<{ askId: number; sources: Screenshot[] }>("ask-sources", (e) => {
+        if (e.payload.askId === idRef.current) setSources(e.payload.sources);
+      }),
+    );
+    add(
+      listen<{ askId: number; token: string }>("ask-token", (e) => {
+        if (e.payload.askId === idRef.current)
+          setAnswer((a) => a + e.payload.token);
+      }),
+    );
+    add(
+      listen<{ askId: number }>("ask-done", (e) => {
+        if (e.payload.askId === idRef.current) setBusy(false);
+      }),
+    );
+    return () => {
+      dead = true;
+      un.forEach((fn) => fn());
+      invoke("cancel_ask").catch(() => {});
+    };
+  }, []);
+
+  const ask = async (text: string) => {
+    const t = text.trim();
+    if (!t || busy) return;
+    const id = Date.now();
+    idRef.current = id;
+    setQ(t);
+    setAnswer("");
+    setSources([]);
+    setErr("");
+    setBusy(true);
+    try {
+      await invoke("ask_nery", { question: t, askId: id });
+    } catch (e) {
+      if (isLicenseErr(e)) onNeedLicense();
+      else setErr(cleanErr(e));
+    } finally {
+      if (idRef.current === id) setBusy(false);
+    }
+  };
+
+  const stop = () => {
+    invoke("cancel_ask").catch(() => {});
+    setBusy(false);
+  };
+
+  return (
+    <section className="ask">
+      <LiveLine />
+      <div className="ask-box">
+        <input
+          className="ask-input"
+          type="text"
+          value={q}
+          placeholder="Ask about anything you saw or heard…"
+          aria-label="Ask Nery"
+          disabled={locked}
+          onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && ask(q)}
+          autoFocus
+        />
+        {busy ? (
+          <button type="button" className="deep-cancel-btn" onClick={stop}>
+            Stop
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="deep-index-btn"
+            disabled={locked || !q.trim()}
+            onClick={() => ask(q)}
+          >
+            Ask
+          </button>
+        )}
+      </div>
+
+      {locked && (
+        <p className="modal-hint warn">
+          Ask Nery is paused until you unlock Nery.
+        </p>
+      )}
+
+      {!answer && !busy && !err && (
+        <div className="ask-chips">
+          {ASK_IDEAS.map((i) => (
+            <button
+              key={i}
+              type="button"
+              className="chip"
+              disabled={locked}
+              onClick={() => ask(i)}
+            >
+              {i}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {err && <p className="status error">{err}</p>}
+
+      {(answer || busy) && (
+        <div className="panel">
+          <div className="panel-inner">
+            <div className="ask-answer">
+              {busy && !answer && (
+                <span className="spinner" aria-hidden="true" />
+              )}
+              <Markdown
+                text={answer}
+                onCite={(n) => {
+                  const src = sources[n - 1];
+                  if (src) onOpen(src);
+                }}
+                citeValid={(n) => !!sources[n - 1]}
+              />
+              {busy && <span className="caret" aria-hidden="true" />}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {sources.length > 0 && (
+        <div className="src-list">
+          <span className="modal-label">Sources</span>
+          {sources.map((h, i) => (
+            <button
+              key={`${h.kind}-${h.id}`}
+              type="button"
+              className="src-card"
+              onClick={() => onOpen(h)}
+            >
+              <span className="src-n">{i + 1}</span>
+              <span className="src-body">
+                <span className="src-head">
+                  <span
+                    className={`badge ${
+                      h.kind === "audio"
+                        ? "badge-audio"
+                        : h.kind === "screen"
+                          ? "badge-screen"
+                          : "badge-ai"
+                    }`}
+                  >
+                    {(h.kind ?? "screen").toUpperCase()}
+                  </span>
+                  {fmtWhen(h.created_at)}
+                  {h.app ? ` · ${h.app}` : ""}
+                  {h.title && h.kind !== "audio" ? ` · ${h.title}` : ""}
+                </span>
+                <span className="src-text">
+                  {h.snippet || h.extracted_text}
+                </span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RecapPanel({
+  day,
+  setDay,
+  locked,
+  onNeedLicense,
+  onOpenSession,
+  flash,
+}: {
+  day: number;
+  setDay: (d: number) => void;
+  locked: boolean;
+  onNeedLicense: () => void;
+  onOpenSession: (s: SessionRow) => void;
+  flash: (m: string) => void;
+}) {
+  const [now, setNow] = useState<NowCtx | null>(null);
+  const [recap, setRecap] = useState<Recap | null>(null);
+  const [busy, setBusy] = useState("");
+
+  const load = () =>
+    invoke<Recap>("get_day_recap", { dayTs: day })
+      .then(setRecap)
+      .catch(() => {});
+
+  useEffect(() => {
+    load();
+    const t = setInterval(() => {
+      if (!document.hidden) load();
+    }, 15000);
+    return () => clearInterval(t);
+  }, [day]);
+
+  useEffect(() => {
+    const f = () =>
+      invoke<NowCtx>("get_now")
+        .then(setNow)
+        .catch(() => {});
+    f();
+    const t = setInterval(() => {
+      if (!document.hidden) f();
+    }, 5000);
+    return () => clearInterval(t);
+  }, []);
+
+  const summarize = async (period: "hour" | "day", start: number) => {
+    setBusy(`${period}-${start}`);
+    try {
+      await invoke("summarize_now", { period, startTs: start });
+      await load();
+    } catch (e) {
+      if (isLicenseErr(e)) onNeedLicense();
+      else flash(`Summary failed: ${cleanErr(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const isToday = recap ? Date.now() / 1000 < recap.day_start + 86400 : true;
+  const maxApp = recap?.apps[0]?.secs || 1;
+  const title = new Date(day * 1000).toLocaleDateString([], {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  });
+
+  return (
+    <section className="recap">
+      <div className="panel now-card">
+        <div className="panel-inner">
+          <div className="now-head">
+            <span className="live-dot" aria-hidden="true" />
+            <span className="modal-label">Right now</span>
+          </div>
+          {now && now.app ? (
+            <>
+              <p className="now-app">
+                {now.app}
+                {now.title && <span className="now-title"> · {now.title}</span>}
+              </p>
+              {now.recent_apps.length > 0 && (
+                <p className="modal-hint">
+                  Last 30 min:{" "}
+                  {now.recent_apps
+                    .map((a) => `${a.app} ${fmtDur(a.secs)}`)
+                    .join(" · ")}
+                </p>
+              )}
+              {now.last_lines.length > 0 && (
+                <p className="now-heard">
+                  Just heard: “{now.last_lines.join(" ")}”
+                </p>
+              )}
+            </>
+          ) : (
+            <p className="modal-hint">
+              Start capture to see what Nery notices as you work.
+            </p>
+          )}
+        </div>
+      </div>
+
+      <div className="day-nav">
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="Previous day"
+          onClick={() => setDay(day - 7200)}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M15 5l-7 7 7 7" />
+          </svg>
+        </button>
+        <span className="day-title">{title}</span>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="Next day"
+          disabled={isToday}
+          onClick={() => setDay(day + 86400 + 7200)}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 5l7 7-7 7" />
+          </svg>
+        </button>
+        {!isToday && (
+          <button
+            type="button"
+            className="deep-cancel-btn"
+            onClick={() => setDay(Math.floor(Date.now() / 1000))}
+          >
+            Today
+          </button>
+        )}
+        {recap && (
+          <span className="modal-hint day-count">
+            {recap.captures} captures · {recap.voice_segments} voice segments
+          </span>
+        )}
+      </div>
+
+      {recap && (
+        <>
+          <div className="panel">
+            <div className="panel-inner">
+              <div className="now-head">
+                <span className="modal-label">Day summary</span>
+                {recap.hours.length > 0 && (
+                  <button
+                    type="button"
+                    className="see-more-btn"
+                    disabled={locked || busy === `day-${recap.day_start}`}
+                    onClick={() => summarize("day", recap.day_start)}
+                  >
+                    {busy === `day-${recap.day_start}`
+                      ? "Writing…"
+                      : recap.day_summary
+                        ? "Rewrite"
+                        : isToday
+                          ? "Summarize so far"
+                          : "Summarize"}
+                  </button>
+                )}
+              </div>
+              {recap.day_summary ? (
+                <Markdown text={recap.day_summary} />
+              ) : (
+                <p className="recap-text">
+                  {recap.hours.length === 0
+                    ? "Nothing was captured on this day."
+                    : "No written summary yet. Nery writes one in the background once the day is over, or press Summarize."}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {recap.apps.length > 0 && (
+            <div className="panel">
+              <div className="panel-inner">
+                <span className="modal-label">Time by app</span>
+                <div className="app-bars">
+                  {recap.apps.slice(0, 8).map((a) => (
+                    <div className="app-row" key={a.app}>
+                      <span className="app-name" title={a.app}>
+                        {a.app}
+                      </span>
+                      <span className="app-track">
+                        <span
+                          className="app-fill"
+                          style={{ width: `${(a.secs / maxApp) * 100}%` }}
+                        />
+                      </span>
+                      <span className="app-dur">{fmtDur(a.secs)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {recap.sessions.length > 0 && (
+            <div className="recap-block">
+              <span className="modal-label">Meetings &amp; conversations</span>
+              {recap.sessions.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className="src-card"
+                  onClick={() => onOpenSession(m)}
+                >
+                  <span className="src-n">{m.is_meeting ? "M" : "C"}</span>
+                  <span className="src-body">
+                    <span className="src-head">
+                      {fmtClock(m.start_ts)}–{fmtClock(m.end_ts)} ·{" "}
+                      {fmtDur(m.end_ts - m.start_ts)}
+                      {m.app ? ` · ${m.app}` : ""}
+                    </span>
+                    <span className="src-title">{m.title}</span>
+                    {m.summary && <span className="src-text">{m.summary}</span>}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {recap.hours.length > 0 && (
+            <div className="recap-block">
+              <span className="modal-label">Hour by hour</span>
+              {recap.hours.map((h) => (
+                <div className="hour-row" key={h.start}>
+                  <div className="hour-time">
+                    <b>{fmtClock(h.start)}</b>
+                    <span>{fmtDur(h.active_secs)} active</span>
+                  </div>
+                  <div className="hour-body">
+                    {h.top_apps.length > 0 && (
+                      <p className="modal-hint">
+                        {h.top_apps
+                          .map((a) => `${a.app} ${fmtDur(a.secs)}`)
+                          .join(" · ")}
+                      </p>
+                    )}
+                    {h.text ? (
+                      <Markdown text={h.text} />
+                    ) : (
+                      h.active_secs >= 60 && (
+                        <button
+                          type="button"
+                          className="see-more-btn"
+                          disabled={locked || busy === `hour-${h.start}`}
+                          onClick={() => summarize("hour", h.start)}
+                        >
+                          {busy === `hour-${h.start}`
+                            ? "Writing…"
+                            : "Summarize this hour"}
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function Root() {
   const label = getCurrentWindow().label;
-  if (label === "tray") return <TrayPanel />;
-  if (label === "float") return <FloatPanel />;
-  return <App />;
+  return (
+    <LockGate label={label} mark={<NeryMark id="lock-n" />}>
+      {label === "tray" ? (
+        <TrayPanel />
+      ) : label === "float" ? (
+        <FloatPanel />
+      ) : (
+        <App />
+      )}
+    </LockGate>
+  );
 }
 
 function App() {
@@ -1152,6 +1758,17 @@ function App() {
       setAutoDescribe(await invoke<boolean>("get_auto_describe"));
       setRetentionDays(await invoke<number>("get_retention_days"));
       setFloatOn(await invoke<boolean>("get_float_enabled"));
+      const ai = await invoke<{
+        expand: boolean;
+        redact: boolean;
+        chat_model: string;
+      }>("get_ai_settings");
+      setAiExpand(ai.expand);
+      setAiRedact(ai.redact);
+      setChatModel(ai.chat_model);
+      invoke<string[]>("list_models")
+        .then(setModelList)
+        .catch(() => {});
       const as = await invoke<{
         source: "mic" | "system";
         save: boolean;
@@ -1231,6 +1848,66 @@ function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const [audioOn, setAudioOn] = useState(false);
   const [audioView, setAudioView] = useState<Screenshot | null>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const audioSegs = useMemo(() => parseSegs(audioView?.segs), [audioView]);
+  const [sessionView, setSessionView] = useState<SessionRow | null>(null);
+  const [sessionLines, setSessionLines] = useState<Screenshot[]>([]);
+  const [mode, setMode] = useState<Mode>("search");
+  const [recapDay, setRecapDay] = useState(() => Math.floor(Date.now() / 1000));
+  const [aiExpand, setAiExpand] = useState(true);
+  const [aiRedact, setAiRedact] = useState(true);
+  const [chatModel, setChatModel] = useState("");
+  const [modelList, setModelList] = useState<string[]>([]);
+
+  const openSession = async (m: SessionRow) => {
+    setSessionView(m);
+    setSessionLines([]);
+    try {
+      setSessionLines(
+        await invoke<Screenshot[]>("get_session_lines", { id: m.id }),
+      );
+    } catch (err) {
+      flash(`Could not load the conversation: ${String(err)}`);
+    }
+  };
+
+  const openHit = (h: Screenshot) => {
+    const k = h.kind ?? "screen";
+    if (k === "audio") {
+      setAudioView(h);
+    } else if (k === "meeting") {
+      openSession({
+        id: h.session_id || h.id,
+        start_ts: h.created_at,
+        end_ts: h.end_ts ?? h.created_at,
+        title: h.title ?? "Conversation",
+        app: h.app ?? "",
+        is_meeting: true,
+        seg_count: 0,
+        summary: h.extracted_text,
+      });
+    } else if (k === "summary") {
+      setRecapDay(h.created_at);
+      setMode("recap");
+    } else {
+      setFilter("all");
+      setScreenshots((prev) =>
+        prev.some((x) => keyOf(x) === keyOf(h)) ? prev : [...prev, h],
+      );
+      setViewerId(h.id);
+    }
+  };
+
+  const saveAi = async (expand: boolean, redact: boolean, model: string) => {
+    setAiExpand(expand);
+    setAiRedact(redact);
+    setChatModel(model);
+    try {
+      await invoke("set_ai_settings", { expand, redact, chatModel: model });
+    } catch (err) {
+      setError(`Could not save setting: ${String(err)}`);
+    }
+  };
   const [audioEditing, setAudioEditing] = useState(false);
   const [audioDraft, setAudioDraft] = useState("");
   const [audioSaving, setAudioSaving] = useState(false);
@@ -1320,6 +1997,15 @@ function App() {
       flash("Transcript deleted");
     } catch (err) {
       flash(`Delete failed: ${String(err)}`);
+    }
+  };
+
+  const retryTranscription = async (id: number) => {
+    try {
+      await invoke("retry_transcription", { id });
+    } catch (err) {
+      if (isLicenseErr(err)) setPaywallOpen(true);
+      else flash(cleanErr(err));
     }
   };
 
@@ -1419,6 +2105,14 @@ function App() {
   }, [audioView, audioEditing, audioConfirm]);
 
   useEffect(() => {
+    if (!sessionView) return;
+    const onKey = (e: KeyboardEvent) =>
+      e.key === "Escape" && !audioView && setSessionView(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [sessionView, audioView]);
+
+  useEffect(() => {
     if (!settingsOpen) return;
     const onKey = (e: KeyboardEvent) =>
       e.key === "Escape" && setSettingsOpen(false);
@@ -1454,7 +2148,7 @@ function App() {
     document.body.style.overflow = "hidden";
 
     [visible[viewerIndex - 1], visible[viewerIndex + 1]].forEach((n) => {
-      if (n) new Image().src = convertFileSrc(n.path);
+      if (n) new Image().src = convertFileSrc(n.path, "nery");
     });
 
     return () => {
@@ -1480,6 +2174,41 @@ function App() {
       ),
     );
     add(listen("scan-finished", () => setScanProgress("")));
+
+    add(
+      listen<Screenshot>("transcript-created", (e) => {
+        if (queryRef.current.trim() !== "") return;
+        setScreenshots((prev) =>
+          prev.some((s) => keyOf(s) === keyOf(e.payload))
+            ? prev
+            : [e.payload, ...prev],
+        );
+      }),
+    );
+    add(
+      listen<Screenshot>("transcript-updated", (e) => {
+        const u = e.payload;
+        setScreenshots((prev) =>
+          prev.map((s) => (keyOf(s) === keyOf(u) ? { ...s, ...u } : s)),
+        );
+        setAudioView((v) =>
+          v && isAudioHit(v) && v.id === u.id ? { ...v, ...u } : v,
+        );
+        setSessionLines((l) =>
+          l.map((x) => (x.id === u.id ? { ...x, ...u } : x)),
+        );
+      }),
+    );
+    add(
+      listen<{ id: number }>("transcript-removed", (e) => {
+        setScreenshots((prev) =>
+          prev.filter((s) => !(isAudioHit(s) && s.id === e.payload.id)),
+        );
+        setAudioView((v) =>
+          v && isAudioHit(v) && v.id === e.payload.id ? null : v,
+        );
+      }),
+    );
     add(
       listen<{ screen: boolean; audio: boolean }>("capture-state", (e) => {
         setIsCapturing(e.payload.screen);
@@ -1511,7 +2240,6 @@ function App() {
       ),
     );
 
-    // Model download
     add(
       listen<ModelProgress>("model-progress", (e) => {
         setModelError("");
@@ -1555,6 +2283,7 @@ function App() {
     );
     add(
       listen("focus-search", () => {
+        setMode("search");
         searchRef.current?.focus();
         searchRef.current?.select();
       }),
@@ -1602,6 +2331,7 @@ function App() {
     if (!isCapturing && !audioOn) return;
     const t = setInterval(
       async () => {
+        if (queryRef.current.trim() !== "") return;
         const r = await invoke<Screenshot[]>("search_all", {
           query: queryRef.current.trim(),
         });
@@ -1621,35 +2351,35 @@ function App() {
     setError("");
 
     try {
-      const wordCount = q === "" ? 0 : q.split(/\s+/).length;
-
       let results = await invoke<Screenshot[]>("search_all", { query: q });
       if (myId !== requestId.current) return;
       setScreenshots(results);
 
-      // Voice-only view: the screenshot-specific searches below are wasted work.
-      if (filterRef.current === "audio") return;
-
       let topic = q;
-      if (wordCount > 1) {
+      if (q !== "") {
         try {
-          const nl = await invoke<{ topic: string; shots: Screenshot[] }>(
-            "natural_search",
-            { query: q },
-          );
+          const hy = await invoke<{
+            hits: Screenshot[];
+            topic: string;
+            expanded: string[];
+          }>("hybrid_search", { query: q });
           if (myId !== requestId.current) return;
-          topic = nl.topic || q;
-          const seen = new Set(screenIds(results));
-          const extra = nl.shots.filter((s) => !seen.has(s.id));
-          if (extra.length > 0) {
-            results = [...results, ...extra];
-            setScreenshots(results);
-            setNlTopic(topic);
-          }
+          topic = hy.topic || q;
+          results = hy.hits;
+          setScreenshots(results);
+          setNlTopic(
+            hy.expanded.length > 0
+              ? `also tried: ${hy.expanded.slice(0, 4).join(", ")}`
+              : hy.hits.length > 0
+                ? "ranked by relevance"
+                : "",
+          );
         } catch (err) {
-          console.warn("Described search unavailable, using text only:", err);
+          console.warn("Smart search unavailable, using keywords only:", err);
         }
       }
+
+      if (filterRef.current === "audio") return;
 
       const topicWords = topic.split(/\s+/).filter(Boolean).length;
       if (
@@ -1739,7 +2469,7 @@ function App() {
           : "No screen captures in these results.";
       if (filter === "audio")
         return `${n} voice transcript${n === 1 ? "" : "s"}`;
-      return `${n} result${n === 1 ? "" : "s"}${nlTopic ? ` · best guesses for “${nlTopic}”` : ""}`;
+      return `${n} result${n === 1 ? "" : "s"}${nlTopic ? ` · ${nlTopic}` : ""}`;
     }
     if (searchQuery.trim() !== "") return `No results match "${searchQuery}".`;
     return "Choose a folder and scan to index your screenshots.";
@@ -1806,7 +2536,10 @@ function App() {
               type="text"
               placeholder="Search, or describe it: an article about solar panels"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setMode("search");
+              }}
               aria-label="Search screenshots"
               ref={searchRef}
             />
@@ -1896,6 +2629,42 @@ function App() {
       </header>
 
       <main className="content">
+        <div className="modebar">
+          <div
+            className="view-toggle mode-toggle"
+            role="group"
+            aria-label="Mode"
+          >
+            {(
+              [
+                [
+                  "search",
+                  "Search",
+                  "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5",
+                ],
+                [
+                  "ask",
+                  "Ask Nery",
+                  "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z",
+                ],
+                ["recap", "Recap", "M4 5h16M4 12h10M4 19h16"],
+              ] as const
+            ).map(([k, label, d]) => (
+              <button
+                key={k}
+                type="button"
+                className={mode === k ? "active" : ""}
+                aria-pressed={mode === k}
+                onClick={() => setMode(k)}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d={d} />
+                </svg>
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
         {license && license.state !== "licensed" && (
           <div
             className={`license-banner${locked ? " expired" : ""}`}
@@ -1953,309 +2722,372 @@ function App() {
             )}
           </div>
         )}
-        <div className="statusbar">
-          <p className={`status${error ? " error" : ""}`} role="status">
-            {aiSearch && <span className="spinner" aria-hidden="true" />}
-            {status()}
-          </p>
+        {mode === "search" && (
+          <>
+            <div className="statusbar">
+              <p className={`status${error ? " error" : ""}`} role="status">
+                {aiSearch && <span className="spinner" aria-hidden="true" />}
+                {status()}
+              </p>
 
-          <div className="statusbar-controls">
-            <div
-              className="view-toggle filter-toggle"
-              role="group"
-              aria-label="Show"
-            >
-              {(
-                [
-                  ["all", "All"],
-                  ["screen", "Screen"],
-                  ["audio", "Audio"],
-                ] as const
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={filter === k ? "active" : ""}
-                  aria-pressed={filter === k}
-                  onClick={() => changeFilter(k)}
+              <div className="statusbar-controls">
+                <div
+                  className="view-toggle filter-toggle"
+                  role="group"
+                  aria-label="Show"
                 >
-                  {label}
-                  <span className="filter-count">{counts[k]}</span>
-                </button>
-              ))}
-            </div>
-            <div className="view-toggle" role="group" aria-label="View mode">
-              <button
-                type="button"
-                className={viewMode === "gallery" ? "active" : ""}
-                aria-pressed={viewMode === "gallery"}
-                onClick={() => setViewMode("gallery")}
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <rect x="3" y="3" width="7" height="7" rx="1" />
-                  <rect x="14" y="3" width="7" height="7" rx="1" />
-                  <rect x="3" y="14" width="7" height="7" rx="1" />
-                  <rect x="14" y="14" width="7" height="7" rx="1" />
-                </svg>
-                Gallery
-              </button>
-              <button
-                type="button"
-                className={viewMode === "timeline" ? "active" : ""}
-                aria-pressed={viewMode === "timeline"}
-                onClick={() => setViewMode("timeline")}
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M12 3v18" />
-                  <circle cx="12" cy="7" r="2" />
-                  <circle cx="12" cy="17" r="2" />
-                  <path d="M16 7h5M3 17h5" />
-                </svg>
-                Timeline
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* AI model: download progress / error */}
-        {aiReady === false && (
-          <div className={`task${modelError ? " failed" : ""}`} role="status">
-            <div className="task-inner">
-              <div className="task-head">
-                <span>
-                  {modelError
-                    ? "AI model setup failed"
-                    : modelProgress
-                      ? phaseLabel(modelProgress.status)
-                      : "Starting local AI engine"}
-                </span>
-                {!modelError && modelPct !== null && (
-                  <span className="task-value">{modelPct}%</span>
-                )}
+                  {(
+                    [
+                      ["all", "All"],
+                      ["screen", "Screen"],
+                      ["audio", "Audio"],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={filter === k ? "active" : ""}
+                      aria-pressed={filter === k}
+                      onClick={() => changeFilter(k)}
+                    >
+                      {label}
+                      <span className="filter-count">{counts[k]}</span>
+                    </button>
+                  ))}
+                </div>
+                <div
+                  className="view-toggle"
+                  role="group"
+                  aria-label="View mode"
+                >
+                  <button
+                    type="button"
+                    className={viewMode === "gallery" ? "active" : ""}
+                    aria-pressed={viewMode === "gallery"}
+                    onClick={() => setViewMode("gallery")}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="3" y="3" width="7" height="7" rx="1" />
+                      <rect x="14" y="3" width="7" height="7" rx="1" />
+                      <rect x="3" y="14" width="7" height="7" rx="1" />
+                      <rect x="14" y="14" width="7" height="7" rx="1" />
+                    </svg>
+                    Gallery
+                  </button>
+                  <button
+                    type="button"
+                    className={viewMode === "timeline" ? "active" : ""}
+                    aria-pressed={viewMode === "timeline"}
+                    onClick={() => setViewMode("timeline")}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M12 3v18" />
+                      <circle cx="12" cy="7" r="2" />
+                      <circle cx="12" cy="17" r="2" />
+                      <path d="M16 7h5M3 17h5" />
+                    </svg>
+                    Timeline
+                  </button>
+                </div>
               </div>
+            </div>
 
-              {modelError ? (
-                <p className="task-meta task-meta-error">{modelError}</p>
-              ) : (
-                <>
-                  <div className="bar">
-                    <div
-                      className={`bar-fill${modelPct === null ? " indeterminate" : ""}`}
-                      style={
-                        modelPct !== null
-                          ? { width: `${modelPct}%` }
-                          : undefined
-                      }
-                    />
+            {aiReady === false && (
+              <div
+                className={`task${modelError ? " failed" : ""}`}
+                role="status"
+              >
+                <div className="task-inner">
+                  <div className="task-head">
+                    <span>
+                      {modelError
+                        ? "AI model setup failed"
+                        : modelProgress
+                          ? phaseLabel(modelProgress.status)
+                          : "Starting local AI engine"}
+                    </span>
+                    {!modelError && modelPct !== null && (
+                      <span className="task-value">{modelPct}%</span>
+                    )}
                   </div>
-                  <p className="task-meta">
-                    {modelProgress?.model ?? MODEL}
-                    {modelProgress && modelProgress.total > 0
-                      ? ` · ${fmtBytes(modelProgress.completed)} of ${fmtBytes(modelProgress.total)}`
-                      : ""}
-                    {" · one-time download, then fully offline"}
-                  </p>
-                </>
-              )}
-            </div>
-          </div>
-        )}
 
-        {/* Deep index */}
-        {deepProgress ? (
-          <div className="task">
-            <div className="task-inner">
-              <div className="task-head">
-                <span>Deep indexing images</span>
-                <span className="task-value">
-                  {deepStopping
-                    ? "Stopping…"
-                    : `${deepProgress.done} / ${deepProgress.total}`}
-                </span>
-              </div>
-              <div className="bar">
-                <div className="bar-fill" style={{ width: `${deepPct}%` }} />
-              </div>
-              <div className="task-footer">
-                <p className="task-meta">
-                  {deepStopping
-                    ? "Finishing the current image…"
-                    : "Running AI on your CPU"}
-                </p>
-                <button
-                  className="task-cancel-btn"
-                  disabled={deepStopping}
-                  onClick={async () => {
-                    await invoke("cancel_deep_index");
-                    setDeepProgress((prev) =>
-                      prev ? { ...prev, done: -1 } : null,
-                    );
-                  }}
-                >
-                  Stop
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : aiReady && emptyCount > 0 ? (
-          <div className="deep-index-container">
-            {!confirmDeepIndex ? (
-              <button
-                className="deep-index-btn"
-                disabled={loading}
-                onClick={() => setConfirmDeepIndex(true)}
-              >
-                Deep index {emptyCount} remaining image
-                {emptyCount === 1 ? "" : "s"}
-              </button>
-            ) : (
-              <div className="deep-confirm">
-                <p>Run AI on {emptyCount} images? This uses CPU.</p>
-                <button
-                  className="deep-index-btn"
-                  onClick={async () => {
-                    setConfirmDeepIndex(false);
-                    setLoading(true);
-                    try {
-                      setDeepProgress({ done: 0, total: emptyCount });
-                      await invoke("deep_index_empty");
-
-                      const result = await invoke<Screenshot[]>(
-                        "search_screenshots",
-                        { query: "" },
-                      );
-                      setScreenshots(result);
-                      setEmptyCount(0);
-                    } catch (err) {
-                      if (isLicenseErr(err)) setPaywallOpen(true);
-                      else setError(`Deep index failed: ${String(err)}`);
-                    } finally {
-                      setLoading(false);
-                      setDeepProgress(null);
-                    }
-                  }}
-                >
-                  Yes, start
-                </button>
-                <button
-                  className="deep-cancel-btn"
-                  onClick={() => setConfirmDeepIndex(false)}
-                >
-                  Cancel
-                </button>
+                  {modelError ? (
+                    <p className="task-meta task-meta-error">{modelError}</p>
+                  ) : (
+                    <>
+                      <div className="bar">
+                        <div
+                          className={`bar-fill${modelPct === null ? " indeterminate" : ""}`}
+                          style={
+                            modelPct !== null
+                              ? { width: `${modelPct}%` }
+                              : undefined
+                          }
+                        />
+                      </div>
+                      <p className="task-meta">
+                        {modelProgress?.model ?? MODEL}
+                        {modelProgress && modelProgress.total > 0
+                          ? ` · ${fmtBytes(modelProgress.completed)} of ${fmtBytes(modelProgress.total)}`
+                          : ""}
+                        {" · one-time download, then fully offline"}
+                      </p>
+                    </>
+                  )}
+                </div>
               </div>
             )}
-          </div>
-        ) : null}
 
-        {viewMode === "gallery" ? (
-          <section className="gallery">
-            {filtered.map((shot) =>
-              isAudioHit(shot) ? (
-                <figure
-                  className="tile clickable"
-                  key={keyOf(shot)}
-                  role="button"
-                  tabIndex={0}
-                  aria-label="Play audio and read transcript"
-                  onClick={() => setAudioView(shot)}
-                  onKeyDown={(e) => e.key === "Enter" && setAudioView(shot)}
-                >
-                  <div className="tile-inner">
-                    <div className="audio-body">
-                      <WaveIcon />
-                      <p className="audio-text">{shot.extracted_text}</p>
-                    </div>
-                    <figcaption>
-                      <Badges shot={shot} showMonitor={false} />
-                      {fmtWhen(shot.created_at)}
-                    </figcaption>
-                  </div>
-                </figure>
-              ) : (
-                <figure className="tile" key={keyOf(shot)}>
-                  <div className="tile-inner">
-                    <Thumb shot={shot} onOpen={() => openViewer(shot.id)} />
-                    <figcaption title={shot.filename}>
-                      <Badges shot={shot} showMonitor={monitorCount > 1} />
-                      {shot.filename}
-                    </figcaption>
-                  </div>
-                </figure>
-              ),
-            )}
-          </section>
-        ) : (
-          <section className="timeline">
-            {sortedShots.map((shot) => {
-              const audio = isAudioHit(shot);
-              const key = keyOf(shot);
-              const date = new Date(shot.created_at * 1000);
-              const timeString = date.toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              });
-              const isExpanded = expandedItems.has(key);
-
-              return (
-                <div className="timeline-item" key={key}>
-                  <div className="timeline-marker">
-                    <span className="timeline-time">{timeString}</span>
-                    <span className="timeline-date">
-                      {date.toLocaleDateString()}
+            {deepProgress ? (
+              <div className="task">
+                <div className="task-inner">
+                  <div className="task-head">
+                    <span>Deep indexing images</span>
+                    <span className="task-value">
+                      {deepStopping
+                        ? "Stopping…"
+                        : `${deepProgress.done} / ${deepProgress.total}`}
                     </span>
                   </div>
-                  <div className="timeline-rail" aria-hidden="true" />
-                  <div className="timeline-card">
-                    <div className="timeline-card-inner">
-                      {audio ? (
-                        <div
-                          className="timeline-wave clickable"
-                          role="button"
-                          tabIndex={0}
-                          aria-label="Play audio and read transcript"
-                          onClick={() => setAudioView(shot)}
-                          onKeyDown={(e) =>
-                            e.key === "Enter" && setAudioView(shot)
-                          }
-                        >
-                          <WaveIcon />
-                        </div>
-                      ) : (
-                        <div className="timeline-thumb">
-                          <Thumb
-                            shot={shot}
-                            onOpen={() => openViewer(shot.id)}
-                          />
-                        </div>
-                      )}
-                      <div className="timeline-info">
-                        <p className="timeline-filename" title={shot.filename}>
-                          <Badges shot={shot} showMonitor={monitorCount > 1} />
-                          {audio ? "Audio transcript" : shot.filename}
-                        </p>
-                        <p
-                          className={`timeline-snippet${isExpanded ? " expanded" : ""}`}
-                        >
-                          {shot.extracted_text || "No text found"}
-                        </p>
-                        {shot.extracted_text &&
-                          shot.extracted_text.length > 180 && (
-                            <button
-                              type="button"
-                              className="see-more-btn"
-                              onClick={() => toggleExpand(key)}
-                            >
-                              {isExpanded ? "Show less" : "See more…"}
-                            </button>
-                          )}
-                      </div>
-                    </div>
+                  <div className="bar">
+                    <div
+                      className="bar-fill"
+                      style={{ width: `${deepPct}%` }}
+                    />
+                  </div>
+                  <div className="task-footer">
+                    <p className="task-meta">
+                      {deepStopping
+                        ? "Finishing the current image…"
+                        : "Running AI on your CPU"}
+                    </p>
+                    <button
+                      className="task-cancel-btn"
+                      disabled={deepStopping}
+                      onClick={async () => {
+                        await invoke("cancel_deep_index");
+                        setDeepProgress((prev) =>
+                          prev ? { ...prev, done: -1 } : null,
+                        );
+                      }}
+                    >
+                      Stop
+                    </button>
                   </div>
                 </div>
-              );
-            })}
-          </section>
+              </div>
+            ) : aiReady && emptyCount > 0 ? (
+              <div className="deep-index-container">
+                {!confirmDeepIndex ? (
+                  <button
+                    className="deep-index-btn"
+                    disabled={loading}
+                    onClick={() => setConfirmDeepIndex(true)}
+                  >
+                    Deep index {emptyCount} remaining image
+                    {emptyCount === 1 ? "" : "s"}
+                  </button>
+                ) : (
+                  <div className="deep-confirm">
+                    <p>Run AI on {emptyCount} images? This uses CPU.</p>
+                    <button
+                      className="deep-index-btn"
+                      onClick={async () => {
+                        setConfirmDeepIndex(false);
+                        setLoading(true);
+                        try {
+                          setDeepProgress({ done: 0, total: emptyCount });
+                          await invoke("deep_index_empty");
+
+                          const result = await invoke<Screenshot[]>(
+                            "search_screenshots",
+                            { query: "" },
+                          );
+                          setScreenshots(result);
+                          setEmptyCount(0);
+                        } catch (err) {
+                          if (isLicenseErr(err)) setPaywallOpen(true);
+                          else setError(`Deep index failed: ${String(err)}`);
+                        } finally {
+                          setLoading(false);
+                          setDeepProgress(null);
+                        }
+                      }}
+                    >
+                      Yes, start
+                    </button>
+                    <button
+                      className="deep-cancel-btn"
+                      onClick={() => setConfirmDeepIndex(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            {viewMode === "gallery" ? (
+              <section className="gallery">
+                {filtered.map((shot) =>
+                  isAudioHit(shot) ? (
+                    <figure
+                      className="tile clickable"
+                      key={keyOf(shot)}
+                      role="button"
+                      tabIndex={0}
+                      aria-label="Play audio and read transcript"
+                      onClick={() => setAudioView(shot)}
+                      onKeyDown={(e) => e.key === "Enter" && setAudioView(shot)}
+                    >
+                      <div className="tile-inner">
+                        <div className="audio-body">
+                          <WaveIcon live={isPending(shot)} />
+                          {isPending(shot) || isFailed(shot) ? (
+                            <p
+                              className={`audio-text ${isPending(shot) ? "pending" : "failed"}`}
+                            >
+                              <TranscriptState
+                                shot={shot}
+                                onRetry={retryTranscription}
+                              />
+                            </p>
+                          ) : (
+                            <p className="audio-text">{shot.extracted_text}</p>
+                          )}
+                        </div>
+                        <figcaption>
+                          <Badges shot={shot} showMonitor={false} />
+                          {fmtWhen(shot.created_at)}
+                        </figcaption>
+                      </div>
+                    </figure>
+                  ) : (
+                    <figure className="tile" key={keyOf(shot)}>
+                      <div className="tile-inner">
+                        <Thumb shot={shot} onOpen={() => openViewer(shot.id)} />
+                        <figcaption title={shot.title || shot.filename}>
+                          <Badges shot={shot} showMonitor={monitorCount > 1} />
+                          {shot.title || shot.filename}
+                        </figcaption>
+                      </div>
+                    </figure>
+                  ),
+                )}
+              </section>
+            ) : (
+              <section className="timeline">
+                {sortedShots.map((shot) => {
+                  const audio = isAudioHit(shot);
+                  const key = keyOf(shot);
+                  const date = new Date(shot.created_at * 1000);
+                  const timeString = date.toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  });
+                  const isExpanded = expandedItems.has(key);
+
+                  return (
+                    <div className="timeline-item" key={key}>
+                      <div className="timeline-marker">
+                        <span className="timeline-time">{timeString}</span>
+                        <span className="timeline-date">
+                          {date.toLocaleDateString()}
+                        </span>
+                      </div>
+                      <div className="timeline-rail" aria-hidden="true" />
+                      <div className="timeline-card">
+                        <div className="timeline-card-inner">
+                          {audio ? (
+                            <div
+                              className="timeline-wave clickable"
+                              role="button"
+                              tabIndex={0}
+                              aria-label="Play audio and read transcript"
+                              onClick={() => setAudioView(shot)}
+                              onKeyDown={(e) =>
+                                e.key === "Enter" && setAudioView(shot)
+                              }
+                            >
+                              <WaveIcon live={isPending(shot)} />
+                            </div>
+                          ) : (
+                            <div className="timeline-thumb">
+                              <Thumb
+                                shot={shot}
+                                onOpen={() => openViewer(shot.id)}
+                              />
+                            </div>
+                          )}
+                          <div className="timeline-info">
+                            <p
+                              className="timeline-filename"
+                              title={shot.filename}
+                            >
+                              <Badges
+                                shot={shot}
+                                showMonitor={monitorCount > 1}
+                              />
+                              {audio
+                                ? "Audio transcript"
+                                : shot.title || shot.filename}
+                            </p>
+                            <div
+                              className={`timeline-snippet${isExpanded ? " expanded" : ""}`}
+                            >
+                              {isPending(shot) || isFailed(shot) ? (
+                                <TranscriptState
+                                  shot={shot}
+                                  onRetry={retryTranscription}
+                                />
+                              ) : shot.extracted_text ? (
+                                <Markdown text={shot.extracted_text} />
+                              ) : (
+                                "No text found"
+                              )}
+                            </div>
+                            {shot.url && (
+                              <p className="timeline-url" title={shot.url}>
+                                {shot.url}
+                              </p>
+                            )}
+                            {shot.extracted_text &&
+                              shot.extracted_text.length > 180 && (
+                                <button
+                                  type="button"
+                                  className="see-more-btn"
+                                  onClick={() => toggleExpand(key)}
+                                >
+                                  {isExpanded ? "Show less" : "See more…"}
+                                </button>
+                              )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+          </>
+        )}
+
+        {mode === "ask" && (
+          <AskPanel
+            locked={locked}
+            onOpen={openHit}
+            onNeedLicense={() => setPaywallOpen(true)}
+          />
+        )}
+        {mode === "recap" && (
+          <RecapPanel
+            day={recapDay}
+            setDay={setRecapDay}
+            locked={locked}
+            onNeedLicense={() => setPaywallOpen(true)}
+            onOpenSession={openSession}
+            flash={flash}
+          />
         )}
       </main>
 
@@ -2404,7 +3236,7 @@ function App() {
               <div className="lb-frame" key={viewerShot.id}>
                 <img
                   ref={imgRef}
-                  src={convertFileSrc(viewerShot.path)}
+                  src={convertFileSrc(viewerShot.path, "nery")}
                   alt={viewerShot.filename}
                   draggable={false}
                 />
@@ -2472,10 +3304,13 @@ function App() {
                 </>
               ) : (
                 <>
-                  <p className={`lb-desc${descText ? "" : " empty"}`}>
-                    {descText ||
-                      "Nothing was extracted from this image yet. Edit to write your own description."}
-                  </p>
+                  <div className={`lb-desc${descText ? "" : " empty"}`}>
+                    {descText ? (
+                      <Markdown text={descText} />
+                    ) : (
+                      "Nothing was extracted from this image yet. Edit to write your own description."
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="deep-cancel-btn"
@@ -2549,16 +3384,45 @@ function App() {
               </div>
               {audioView.path ? (
                 <audio
+                  ref={audioRef}
                   className="audio-player"
                   controls
                   autoPlay
-                  src={convertFileSrc(audioView.path)}
+                  src={convertFileSrc(audioView.path, "nery")}
                 />
               ) : (
                 <p className="modal-hint warn">
                   No clip was saved for this one. Turn on "Keep audio clips" in
                   Settings to play new recordings back.
                 </p>
+              )}
+
+              {audioView.app && (
+                <p className="modal-hint">
+                  {audioView.app}
+                  {audioView.title ? ` · ${audioView.title}` : ""}
+                </p>
+              )}
+
+              {audioSegs.length > 0 && audioView.path && (
+                <div className="segs">
+                  {audioSegs.map(([s, e, text], i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      className="seg-row"
+                      onClick={() => {
+                        const a = audioRef.current;
+                        if (!a) return;
+                        a.currentTime = s / 1000;
+                        a.play().catch(() => {});
+                      }}
+                    >
+                      <span className="seg-time">{fmtClip(s)}</span>
+                      <span className="seg-text">{text}</span>
+                    </button>
+                  ))}
+                </div>
               )}
 
               {audioEditing ? (
@@ -2595,11 +3459,23 @@ function App() {
                 </>
               ) : (
                 <>
-                  <p className="modal-transcript">{audioView.extracted_text}</p>
+                  {isPending(audioView) || isFailed(audioView) ? (
+                    <p className="modal-transcript">
+                      <TranscriptState
+                        shot={audioView}
+                        onRetry={retryTranscription}
+                      />
+                    </p>
+                  ) : (
+                    <p className="modal-transcript">
+                      {audioView.extracted_text}
+                    </p>
+                  )}
                   <div className="action-row">
                     <button
                       type="button"
                       className="action-btn"
+                      disabled={isPending(audioView) || isFailed(audioView)}
                       onClick={startAudioEdit}
                     >
                       <Icon name="edit" />
@@ -2618,6 +3494,7 @@ function App() {
                     <button
                       type="button"
                       className="action-btn"
+                      disabled={isPending(audioView) || isFailed(audioView)}
                       onClick={downloadTranscript}
                     >
                       <Icon name="download" />
@@ -2661,6 +3538,55 @@ function App() {
         </div>
       )}
 
+      {sessionView && (
+        <div className="modal-backdrop" onClick={() => setSessionView(null)}>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sessionView.title}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-inner">
+              <div className="modal-head">
+                <span>{sessionView.title}</span>
+                <button
+                  className="lb-btn"
+                  onClick={() => setSessionView(null)}
+                  aria-label="Close"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </div>
+              <p className="modal-hint">
+                {fmtWhen(sessionView.start_ts)} ·{" "}
+                {fmtDur(sessionView.end_ts - sessionView.start_ts)}
+                {sessionView.app ? ` · ${sessionView.app}` : ""}
+              </p>
+              {sessionView.summary && <Markdown text={sessionView.summary} />}
+              <div className="segs">
+                {sessionLines.map((l) => (
+                  <button
+                    key={l.id}
+                    type="button"
+                    className="seg-row"
+                    onClick={() => {
+                      setSessionView(null);
+                      setAudioView(l);
+                    }}
+                  >
+                    <span className="seg-time">{fmtClock(l.created_at)}</span>
+                    <span className="seg-text">{l.extracted_text}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {settingsOpen && (
         <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}>
           <div
@@ -2683,6 +3609,8 @@ function App() {
                   </svg>
                 </button>
               </div>
+
+              <SecuritySettings />
 
               <section className="modal-section">
                 <span className="modal-label">License</span>
@@ -2758,6 +3686,49 @@ function App() {
                 {licenseErr && !paywallOpen && (
                   <p className="modal-hint warn">{licenseErr}</p>
                 )}
+              </section>
+
+              <section className="modal-section">
+                <span className="modal-label">AI</span>
+                <label className="modal-check">
+                  <input
+                    type="checkbox"
+                    checked={aiExpand}
+                    onChange={(e) =>
+                      saveAi(e.target.checked, aiRedact, chatModel)
+                    }
+                  />
+                  <span>Expand search queries and recaps with local AI</span>
+                </label>
+                <label className="modal-check">
+                  <input
+                    type="checkbox"
+                    checked={aiRedact}
+                    onChange={(e) =>
+                      saveAi(aiExpand, e.target.checked, chatModel)
+                    }
+                  />
+                  <span>
+                    Mask passwords, keys and card numbers in stored text
+                  </span>
+                </label>
+                <select
+                  className="modal-select"
+                  value={chatModel}
+                  onChange={(e) => saveAi(aiExpand, aiRedact, e.target.value)}
+                  aria-label="Ask Nery model"
+                >
+                  <option value="">Ask Nery model: default (small)</option>
+                  {modelList.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+                <p className="modal-hint">
+                  A larger model gives better answers in Ask Nery and recaps,
+                  but uses more CPU and RAM.
+                </p>
               </section>
 
               <section className="modal-section">
@@ -2991,6 +3962,7 @@ function App() {
           </div>
         </div>
       )}
+
       {paywallOpen && license && license.state !== "licensed" && (
         <div className="modal-backdrop" onClick={() => setPaywallOpen(false)}>
           <div

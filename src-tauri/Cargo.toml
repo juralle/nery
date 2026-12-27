@@ -1,6 +1,6 @@
 [package]
 name = "nery"
-version = "0.1.0"
+version = "0.3.0"
 description = "Your offline memory assistant: search your screen and audio history, fully local."
 authors = ["Juriste Alle"]
 license = "GPL-3.0-only"
@@ -24,7 +24,10 @@ tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.31", features = ["bundled"] }
+# SQLCipher: the whole database is encrypted on disk
+rusqlite = { version = "0.31", features = ["bundled-sqlcipher"] }
+aes-gcm = "0.10"
+percent-encoding = "2"
 walkdir = "2.5"
 image = "0.25"
 reqwest = { version = "0.12", features = ["json",] }
@@ -38,9 +41,34 @@ sha2 = "0.10"
 cpal = "0.15"
 whisper-rs = "0.15"
 active-win-pos-rs = "0.9"
+hmac = "0.12"
+machine-uid = "0.5"
+regex = "1"
+argon2 = "0.5"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Credentials",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+windows-future = "0.2"
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Security_Credentials_UI",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
