@@ -381,15 +381,6 @@ export function SecuritySettings() {
           </option>
         ))}
       </select>
-      <label className="modal-check">
-        <input
-          type="checkbox"
-          checked={status.lock_on_hide}
-          disabled={busy}
-          onChange={(e) => save({ lockOnHide: e.target.checked })}
-        />
-        <span>Lock when Nery is minimized or closed to the tray</span>
-      </label>
       <div className="modal-row">
         <button
           type="button"

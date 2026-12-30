@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nery",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "identifier": "com.synapse.nery",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -20,7 +20,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' nery: http://nery.localhost asset: http://asset.localhost https://asset.localhost blob: data:; style-src 'self' 'unsafe-inline'; media-src 'self' nery: http://nery.localhost asset: http://asset.localhost https://asset.localhost",
+      "csp": "default-src 'self'; img-src 'self' nery: http://nery.localhost https://nery.localhost asset: http://asset.localhost https://asset.localhost blob: data:; style-src 'self' 'unsafe-inline'; media-src 'self' nery: http://nery.localhost https://nery.localhost asset: http://asset.localhost https://asset.localhost",
       "assetProtocol": {
         "enable": true,
         "scope": []
@@ -33,7 +33,7 @@
     "publisher": "Juriste Alle",
     "category": "Productivity",
     "shortDescription": "Your offline memory assistant",
-    "longDescription": "Search your screen and audio history, fully local.",
+    "longDescription": "Search your screen and audio history, local by default.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

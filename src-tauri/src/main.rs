@@ -2,5 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    nery_lib::run()
+    if std::env::args().any(|a| a == "--mcp") {
+        nery_lib::mcp_bridge();
+    } else {
+        nery_lib::run()
+    }
 }

@@ -9,8 +9,11 @@ import {
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
+import "./theme.css";
 import { Markdown } from "./Markdown";
 import { LockGate, SecuritySettings } from "./Lock";
+import { NeryAISettings } from "./NeryAI";
+import { ChatPanel } from "./Chat";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -33,6 +36,7 @@ type Screenshot = {
   score?: number;
   segs?: string;
   source?: string;
+  /** audio only: transcribing | done | failed */
   status?: string;
   error?: string;
 };
@@ -135,8 +139,7 @@ const RETENTION_OPTIONS = [
 ];
 
 const isAudioHit = (s: Screenshot) => s.kind === "audio";
-const isPending = (s: Screenshot) =>
-  s.kind === "audio" && s.status === "transcribing";
+const isPending = (s: Screenshot) => s.kind === "audio" && s.status === "transcribing";
 const isFailed = (s: Screenshot) => s.kind === "audio" && s.status === "failed";
 const PENDING_TEXT = "Transcribing…";
 const FAILED_TEXT = "Transcription failed";
@@ -174,16 +177,13 @@ function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
 
 function WaveIcon({ live }: { live?: boolean }) {
   return (
-    <svg
-      className={`wave${live ? " live" : ""}`}
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-    >
+    <svg className={`wave${live ? " live" : ""}`} viewBox="0 0 24 24" aria-hidden="true">
       <path d="M4 10v4M8 6v12M12 3v18M16 8v8M20 11v2" />
     </svg>
   );
 }
 
+/** "Transcribing…" while Whisper works, "Transcription failed" + Retry if it could not. */
 function TranscriptState({
   shot,
   onRetry,
@@ -277,6 +277,8 @@ const fmtBytes = (n: number) =>
     ? `${(n / 1024 ** 3).toFixed(2)} GB`
     : `${Math.round(n / 1024 ** 2)} MB`;
 
+// PULLLLLLL OLLLAMMMAAAAAAAA ----------
+
 const phaseLabel = (status: string) => {
   if (status.startsWith("pulling manifest")) return "Fetching model info";
   if (status.startsWith("pulling")) return "Downloading AI model";
@@ -333,6 +335,7 @@ function TrayPanel() {
   });
   const [busy, setBusy] = useState<"screen" | "audio" | null>(null);
   const [err, setErr] = useState("");
+
   const [floatOn, setFloatOn] = useState(true);
 
   const refresh = () => {
@@ -615,6 +618,8 @@ function FloatPanel() {
   useEffect(() => {
     refresh();
     const t = setInterval(() => {
+      // While the window is hidden, keep the idle clock fresh so it shows
+      // expanded for a few seconds when it comes back.
       if (document.hidden) {
         poke();
         return;
@@ -666,6 +671,8 @@ function FloatPanel() {
     }
   };
 
+  // Dragging only starts once the mouse actually moves, so a plain click on
+  // the orb still counts as a click (the OS drag loop would swallow it).
   const press = useRef<{ x: number; y: number; drag: boolean } | null>(null);
   const onDown = (e: ReactMouseEvent) => {
     if (e.button !== 0) return;
@@ -828,221 +835,6 @@ function FloatPanel() {
         }}
       />
     </div>
-  );
-}
-
-const ASK_IDEAS = [
-  "What was I doing in the last hour?",
-  "What did I work on yesterday afternoon?",
-  "What was said in my last meeting?",
-  "Where did I see something about invoices?",
-];
-
-function LiveLine() {
-  const [now, setNow] = useState<NowCtx | null>(null);
-  useEffect(() => {
-    const f = () =>
-      invoke<NowCtx>("get_now")
-        .then(setNow)
-        .catch(() => {});
-    f();
-    const t = setInterval(() => {
-      if (!document.hidden) f();
-    }, 6000);
-    return () => clearInterval(t);
-  }, []);
-  if (!now || !now.app) return null;
-  return (
-    <p className="live-line">
-      <span className="live-dot" aria-hidden="true" />
-      Right now: <b>{now.app}</b>
-      {now.title ? ` · ${now.title}` : ""}
-    </p>
-  );
-}
-
-function AskPanel({
-  locked,
-  onOpen,
-  onNeedLicense,
-}: {
-  locked: boolean;
-  onOpen: (h: Screenshot) => void;
-  onNeedLicense: () => void;
-}) {
-  const [q, setQ] = useState("");
-  const [answer, setAnswer] = useState("");
-  const [sources, setSources] = useState<Screenshot[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  const idRef = useRef(0);
-
-  useEffect(() => {
-    const un: Array<() => void> = [];
-    let dead = false;
-    const add = (p: Promise<() => void>) =>
-      p.then((fn) => (dead ? fn() : un.push(fn)));
-    add(
-      listen<{ askId: number; sources: Screenshot[] }>("ask-sources", (e) => {
-        if (e.payload.askId === idRef.current) setSources(e.payload.sources);
-      }),
-    );
-    add(
-      listen<{ askId: number; token: string }>("ask-token", (e) => {
-        if (e.payload.askId === idRef.current)
-          setAnswer((a) => a + e.payload.token);
-      }),
-    );
-    add(
-      listen<{ askId: number }>("ask-done", (e) => {
-        if (e.payload.askId === idRef.current) setBusy(false);
-      }),
-    );
-    return () => {
-      dead = true;
-      un.forEach((fn) => fn());
-      invoke("cancel_ask").catch(() => {});
-    };
-  }, []);
-
-  const ask = async (text: string) => {
-    const t = text.trim();
-    if (!t || busy) return;
-    const id = Date.now();
-    idRef.current = id;
-    setQ(t);
-    setAnswer("");
-    setSources([]);
-    setErr("");
-    setBusy(true);
-    try {
-      await invoke("ask_nery", { question: t, askId: id });
-    } catch (e) {
-      if (isLicenseErr(e)) onNeedLicense();
-      else setErr(cleanErr(e));
-    } finally {
-      if (idRef.current === id) setBusy(false);
-    }
-  };
-
-  const stop = () => {
-    invoke("cancel_ask").catch(() => {});
-    setBusy(false);
-  };
-
-  return (
-    <section className="ask">
-      <LiveLine />
-      <div className="ask-box">
-        <input
-          className="ask-input"
-          type="text"
-          value={q}
-          placeholder="Ask about anything you saw or heard…"
-          aria-label="Ask Nery"
-          disabled={locked}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && ask(q)}
-          autoFocus
-        />
-        {busy ? (
-          <button type="button" className="deep-cancel-btn" onClick={stop}>
-            Stop
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="deep-index-btn"
-            disabled={locked || !q.trim()}
-            onClick={() => ask(q)}
-          >
-            Ask
-          </button>
-        )}
-      </div>
-
-      {locked && (
-        <p className="modal-hint warn">
-          Ask Nery is paused until you unlock Nery.
-        </p>
-      )}
-
-      {!answer && !busy && !err && (
-        <div className="ask-chips">
-          {ASK_IDEAS.map((i) => (
-            <button
-              key={i}
-              type="button"
-              className="chip"
-              disabled={locked}
-              onClick={() => ask(i)}
-            >
-              {i}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {err && <p className="status error">{err}</p>}
-
-      {(answer || busy) && (
-        <div className="panel">
-          <div className="panel-inner">
-            <div className="ask-answer">
-              {busy && !answer && (
-                <span className="spinner" aria-hidden="true" />
-              )}
-              <Markdown
-                text={answer}
-                onCite={(n) => {
-                  const src = sources[n - 1];
-                  if (src) onOpen(src);
-                }}
-                citeValid={(n) => !!sources[n - 1]}
-              />
-              {busy && <span className="caret" aria-hidden="true" />}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {sources.length > 0 && (
-        <div className="src-list">
-          <span className="modal-label">Sources</span>
-          {sources.map((h, i) => (
-            <button
-              key={`${h.kind}-${h.id}`}
-              type="button"
-              className="src-card"
-              onClick={() => onOpen(h)}
-            >
-              <span className="src-n">{i + 1}</span>
-              <span className="src-body">
-                <span className="src-head">
-                  <span
-                    className={`badge ${
-                      h.kind === "audio"
-                        ? "badge-audio"
-                        : h.kind === "screen"
-                          ? "badge-screen"
-                          : "badge-ai"
-                    }`}
-                  >
-                    {(h.kind ?? "screen").toUpperCase()}
-                  </span>
-                  {fmtWhen(h.created_at)}
-                  {h.app ? ` · ${h.app}` : ""}
-                  {h.title && h.kind !== "audio" ? ` · ${h.title}` : ""}
-                </span>
-                <span className="src-text">
-                  {h.snippet || h.extracted_text}
-                </span>
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-    </section>
   );
 }
 
@@ -1871,6 +1663,7 @@ function App() {
     }
   };
 
+  // Opens whatever a source card points at: a screen, a voice clip, a meeting or a summary.
   const openHit = (h: Screenshot) => {
     const k = h.kind ?? "screen";
     if (k === "audio") {
@@ -2169,12 +1962,13 @@ function App() {
         "scan-progress",
         (e) => {
           const { current, total, filename } = e.payload;
-          setScanProgress(`Analyzing ${current}/${total} — ${filename}`);
+          setScanProgress(`Analyzing ${current}/${total}: ${filename}`);
         },
       ),
     );
     add(listen("scan-finished", () => setScanProgress("")));
 
+    // live transcription: a placeholder appears right away, then fills in
     add(
       listen<Screenshot>("transcript-created", (e) => {
         if (queryRef.current.trim() !== "") return;
@@ -2194,9 +1988,7 @@ function App() {
         setAudioView((v) =>
           v && isAudioHit(v) && v.id === u.id ? { ...v, ...u } : v,
         );
-        setSessionLines((l) =>
-          l.map((x) => (x.id === u.id ? { ...x, ...u } : x)),
-        );
+        setSessionLines((l) => l.map((x) => (x.id === u.id ? { ...x, ...u } : x)));
       }),
     );
     add(
@@ -2240,6 +2032,7 @@ function App() {
       ),
     );
 
+    // Model download
     add(
       listen<ModelProgress>("model-progress", (e) => {
         setModelError("");
@@ -2331,6 +2124,7 @@ function App() {
     if (!isCapturing && !audioOn) return;
     const t = setInterval(
       async () => {
+        // Never replace ranked results of a typed search with the plain list.
         if (queryRef.current.trim() !== "") return;
         const r = await invoke<Screenshot[]>("search_all", {
           query: queryRef.current.trim(),
@@ -2355,6 +2149,7 @@ function App() {
       if (myId !== requestId.current) return;
       setScreenshots(results);
 
+      // Stage 2: keywords + meaning + AI query expansion, fused and ranked.
       let topic = q;
       if (q !== "") {
         try {
@@ -2379,6 +2174,7 @@ function App() {
         }
       }
 
+      // Voice-only view: the screenshot-specific vision search below is wasted work.
       if (filterRef.current === "audio") return;
 
       const topicWords = topic.split(/\s+/).filter(Boolean).length;
@@ -2472,7 +2268,7 @@ function App() {
       return `${n} result${n === 1 ? "" : "s"}${nlTopic ? ` · ${nlTopic}` : ""}`;
     }
     if (searchQuery.trim() !== "") return `No results match "${searchQuery}".`;
-    return "Choose a folder and scan to index your screenshots.";
+    return "Turn on Screen capture, or import a folder from Settings.";
   };
 
   const modelPct =
@@ -2524,7 +2320,6 @@ function App() {
                 ery
               </span>
             </h1>
-            <p>Your offline memory assistant</p>
           </div>
 
           <label className="field">
@@ -2546,58 +2341,9 @@ function App() {
           </label>
 
           <div className="topbar-right">
-            <div className="folder">
-              <button
-                className="folder-select-btn"
-                onClick={handleSelectFolder}
-                title="Select folder"
-                aria-label="Select folder"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                </svg>
-              </button>
-              <input
-                type="text"
-                placeholder="C:\Users\Username\Pictures\Screenshots"
-                value={folderPath}
-                onChange={(e) => setFolderPath(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleScan()}
-                aria-label="Screenshots folder path"
-              />
-              <button
-                className="scan-btn"
-                onClick={handleScan}
-                disabled={loading}
-              >
-                {loading ? "Scanning…" : "Scan folder"}
-              </button>
-              <button
-                className={`capture-toggle ${isCapturing ? "active" : ""}`}
-                onClick={toggleCapture}
-              >
-                {isCapturing ? "● Capturing" : "Start Capture"}
-              </button>
-              <button
-                className={`capture-toggle ${audioOn ? "active" : ""}`}
-                onClick={toggleAudio}
-                disabled={audioBusy}
-                title="Transcribe microphone audio locally"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <rect x="9" y="3" width="6" height="11" rx="3" />
-                  <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
-                </svg>
-                {audioBusy
-                  ? "Starting…"
-                  : audioOn
-                    ? "● Listening"
-                    : "Audio Capture"}
-              </button>
-            </div>
             <button
               type="button"
-              className={`icon-btn${floatOn ? " on" : ""}`}
+              className={`icon-btn float-toggle${floatOn ? " on" : ""}`}
               onClick={() => changeFloat(!floatOn)}
               title={
                 floatOn
@@ -2612,6 +2358,32 @@ function App() {
                 <circle cx="12" cy="12" r="3" />
               </svg>
             </button>
+              <button
+                className={`capture-toggle ${isCapturing ? "active" : ""}`}
+                onClick={toggleCapture}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="12" rx="2" />
+                  <path d="M8 20h8M12 16v4" />
+                </svg>
+                {isCapturing ? "Capturing" : "Screen"}
+              </button>
+              <button
+                className={`capture-toggle ${audioOn ? "active" : ""}`}
+                onClick={toggleAudio}
+                disabled={audioBusy}
+                title="Transcribe microphone audio locally"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="3" width="6" height="11" rx="3" />
+                  <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+                </svg>
+                {audioBusy
+                  ? "Starting…"
+                  : audioOn
+                    ? "Listening"
+                    : "Audio"}
+              </button>
             <button
               type="button"
               className="icon-btn"
@@ -2792,6 +2564,7 @@ function App() {
               </div>
             </div>
 
+            {/* AI model: download progress / error */}
             {aiReady === false && (
               <div
                 className={`task${modelError ? " failed" : ""}`}
@@ -2830,7 +2603,7 @@ function App() {
                         {modelProgress && modelProgress.total > 0
                           ? ` · ${fmtBytes(modelProgress.completed)} of ${fmtBytes(modelProgress.total)}`
                           : ""}
-                        {" · one-time download, then fully offline"}
+                        {" · one-time download, then offline by default"}
                       </p>
                     </>
                   )}
@@ -2838,6 +2611,7 @@ function App() {
               </div>
             )}
 
+            {/* Deep index */}
             {deepProgress ? (
               <div className="task">
                 <div className="task-inner">
@@ -3073,7 +2847,7 @@ function App() {
         )}
 
         {mode === "ask" && (
-          <AskPanel
+          <ChatPanel
             locked={locked}
             onOpen={openHit}
             onNeedLicense={() => setPaywallOpen(true)}
@@ -3360,6 +3134,69 @@ function App() {
         </div>
       )}
 
+      {sessionView && (
+        <div className="modal-backdrop" onClick={() => setSessionView(null)}>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Conversation"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-inner">
+              <div className="modal-head">
+                <span>{sessionView.title}</span>
+                <button
+                  className="lb-btn"
+                  onClick={() => setSessionView(null)}
+                  aria-label="Close"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </div>
+              <p className="modal-hint">
+                {fmtWhen(sessionView.start_ts)} ·{" "}
+                {fmtDur(
+                  Math.max(60, sessionView.end_ts - sessionView.start_ts),
+                )}
+                {sessionView.app ? ` · ${sessionView.app}` : ""}
+              </p>
+              {sessionView.summary && (
+                <div className="session-summary">
+                  <Markdown text={sessionView.summary} />
+                </div>
+              )}
+              <div className="session-lines">
+                {sessionLines.map((l) => (
+                  <button
+                    key={l.id}
+                    type="button"
+                    className="seg"
+                    onClick={() => setAudioView(l)}
+                  >
+                    <span className="seg-t">{fmtClock(l.created_at)}</span>
+                    <span
+                      className={isPending(l) || isFailed(l) ? "tr-muted" : undefined}
+                    >
+                      {isPending(l)
+                        ? PENDING_TEXT
+                        : isFailed(l)
+                          ? FAILED_TEXT
+                          : l.extracted_text}
+                    </span>
+                  </button>
+                ))}
+                {sessionLines.length === 0 && (
+                  <p className="modal-hint">Loading transcript…</p>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {audioView && (
         <div className="modal-backdrop" onClick={() => setAudioView(null)}>
           <div
@@ -3371,7 +3208,11 @@ function App() {
           >
             <div className="modal-inner">
               <div className="modal-head">
-                <span>Audio · {fmtWhen(audioView.created_at)}</span>
+                <span>
+                  Audio · {fmtWhen(audioView.created_at)}
+                  {audioView.app ? ` · ${audioView.app}` : ""}
+                  {audioView.source === "system" ? " · system" : ""}
+                </span>
                 <button
                   className="lb-btn"
                   onClick={() => setAudioView(null)}
@@ -3397,32 +3238,28 @@ function App() {
                 </p>
               )}
 
-              {audioView.app && (
-                <p className="modal-hint">
-                  {audioView.app}
-                  {audioView.title ? ` · ${audioView.title}` : ""}
-                </p>
-              )}
-
-              {audioSegs.length > 0 && audioView.path && (
-                <div className="segs">
-                  {audioSegs.map(([s, e, text], i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      className="seg-row"
-                      onClick={() => {
-                        const a = audioRef.current;
-                        if (!a) return;
-                        a.currentTime = s / 1000;
-                        a.play().catch(() => {});
-                      }}
-                    >
-                      <span className="seg-time">{fmtClip(s)}</span>
-                      <span className="seg-text">{text}</span>
-                    </button>
+              {!audioEditing && audioSegs.length > 1 && (
+                <ol className="seg-list">
+                  {audioSegs.map(([a, , t], i) => (
+                    <li key={i}>
+                      <button
+                        type="button"
+                        className="seg"
+                        disabled={!audioView.path}
+                        onClick={() => {
+                          const el = audioRef.current;
+                          if (el) {
+                            el.currentTime = a / 1000;
+                            void el.play();
+                          }
+                        }}
+                      >
+                        <span className="seg-t">{fmtClip(a)}</span>
+                        <span>{t}</span>
+                      </button>
+                    </li>
                   ))}
-                </div>
+                </ol>
               )}
 
               {audioEditing ? (
@@ -3467,9 +3304,7 @@ function App() {
                       />
                     </p>
                   ) : (
-                    <p className="modal-transcript">
-                      {audioView.extracted_text}
-                    </p>
+                    <p className="modal-transcript">{audioView.extracted_text}</p>
                   )}
                   <div className="action-row">
                     <button
@@ -3538,57 +3373,11 @@ function App() {
         </div>
       )}
 
-      {sessionView && (
-        <div className="modal-backdrop" onClick={() => setSessionView(null)}>
-          <div
-            className="modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={sessionView.title}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-inner">
-              <div className="modal-head">
-                <span>{sessionView.title}</span>
-                <button
-                  className="lb-btn"
-                  onClick={() => setSessionView(null)}
-                  aria-label="Close"
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M6 6l12 12M18 6L6 18" />
-                  </svg>
-                </button>
-              </div>
-              <p className="modal-hint">
-                {fmtWhen(sessionView.start_ts)} ·{" "}
-                {fmtDur(sessionView.end_ts - sessionView.start_ts)}
-                {sessionView.app ? ` · ${sessionView.app}` : ""}
-              </p>
-              {sessionView.summary && <Markdown text={sessionView.summary} />}
-              <div className="segs">
-                {sessionLines.map((l) => (
-                  <button
-                    key={l.id}
-                    type="button"
-                    className="seg-row"
-                    onClick={() => {
-                      setSessionView(null);
-                      setAudioView(l);
-                    }}
-                  >
-                    <span className="seg-time">{fmtClock(l.created_at)}</span>
-                    <span className="seg-text">{l.extracted_text}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {settingsOpen && (
-        <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}>
+        <div
+          className="modal-backdrop settings"
+          onClick={() => setSettingsOpen(false)}
+        >
           <div
             className="modal"
             role="dialog"
@@ -3609,8 +3398,6 @@ function App() {
                   </svg>
                 </button>
               </div>
-
-              <SecuritySettings />
 
               <section className="modal-section">
                 <span className="modal-label">License</span>
@@ -3689,47 +3476,41 @@ function App() {
               </section>
 
               <section className="modal-section">
-                <span className="modal-label">AI</span>
-                <label className="modal-check">
+                <span className="modal-label">Import screenshots</span>
+                <div className="modal-row">
                   <input
-                    type="checkbox"
-                    checked={aiExpand}
-                    onChange={(e) =>
-                      saveAi(e.target.checked, aiRedact, chatModel)
-                    }
+                    className="modal-input"
+                    type="text"
+                    placeholder="C:\Users\Username\Pictures\Screenshots"
+                    value={folderPath}
+                    onChange={(e) => setFolderPath(e.target.value)}
+                    aria-label="Screenshots folder path"
                   />
-                  <span>Expand search queries and recaps with local AI</span>
-                </label>
-                <label className="modal-check">
-                  <input
-                    type="checkbox"
-                    checked={aiRedact}
-                    onChange={(e) =>
-                      saveAi(aiExpand, e.target.checked, chatModel)
-                    }
-                  />
-                  <span>
-                    Mask passwords, keys and card numbers in stored text
-                  </span>
-                </label>
-                <select
-                  className="modal-select"
-                  value={chatModel}
-                  onChange={(e) => saveAi(aiExpand, aiRedact, e.target.value)}
-                  aria-label="Ask Nery model"
-                >
-                  <option value="">Ask Nery model: default (small)</option>
-                  {modelList.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-                <p className="modal-hint">
-                  A larger model gives better answers in Ask Nery and recaps,
-                  but uses more CPU and RAM.
-                </p>
+                  <button
+                    type="button"
+                    className="deep-cancel-btn"
+                    onClick={handleSelectFolder}
+                  >
+                    Browse
+                  </button>
+                  <button
+                    type="button"
+                    className="deep-index-btn"
+                    disabled={loading || !folderPath}
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setMode("search");
+                      handleScan();
+                    }}
+                  >
+                    {loading ? "Scanning…" : "Scan folder"}
+                  </button>
+                </div>
               </section>
+
+              <SecuritySettings />
+
+              <NeryAISettings />
 
               <section className="modal-section">
                 <label htmlFor="retention">Auto-delete captures after</label>
@@ -3748,6 +3529,52 @@ function App() {
                 <p className="modal-hint">
                   Checked at launch and every 6 hours. Only Nery's own captures
                   are deleted, never your screenshots folder.
+                </p>
+              </section>
+
+              <section className="modal-section">
+                <span className="modal-label">Smart search &amp; Ask</span>
+                <label className="modal-check">
+                  <input
+                    type="checkbox"
+                    checked={aiExpand}
+                    onChange={(e) =>
+                      saveAi(e.target.checked, aiRedact, chatModel)
+                    }
+                  />
+                  <span>Let the local AI add related words to my searches</span>
+                </label>
+                <label className="modal-check">
+                  <input
+                    type="checkbox"
+                    checked={aiRedact}
+                    onChange={(e) =>
+                      saveAi(aiExpand, e.target.checked, chatModel)
+                    }
+                  />
+                  <span>
+                    Mask passwords, API keys and card numbers in saved text
+                  </span>
+                </label>
+                <select
+                  className="modal-select"
+                  value={chatModel}
+                  onChange={(e) => saveAi(aiExpand, aiRedact, e.target.value)}
+                  aria-label="Model for Ask Nery and summaries"
+                >
+                  {[chatModel, ...modelList.filter((m) => m !== chatModel)]
+                    .filter((m) => m && !m.startsWith(EMBED_MODEL))
+                    .map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                </select>
+                <p className="modal-hint">
+                  Used for related words, Ask Nery and the hourly and daily
+                  recaps. Bigger models answer better but are slower on CPU.
+                  Masking applies to new captures; images themselves are not
+                  edited.
                 </p>
               </section>
 
@@ -3962,7 +3789,6 @@ function App() {
           </div>
         </div>
       )}
-
       {paywallOpen && license && license.state !== "licensed" && (
         <div className="modal-backdrop" onClick={() => setPaywallOpen(false)}>
           <div
@@ -4008,13 +3834,15 @@ function App() {
                     another PC, deactivate it here first in Settings.
                   </li>
                   <li>
-                    Nery goes online only to activate and to re-check your
-                    license about once a day. It keeps working offline for up to
+                    Nery goes online to download models, to activate and
+                    re-check licenses, and for cloud answers if you turn them
+                    on. It keeps working offline for up to
                     14 days between checks.
                   </li>
                   <li>
-                    Your captures never leave your PC. The license check sends
-                    only your key and an anonymous device ID.
+                    Your database stays on your PC. Text, screenshots or audio
+                    are sent out only if you turn on cloud features or AI app
+                    access.
                   </li>
                   {locked && (
                     <li>

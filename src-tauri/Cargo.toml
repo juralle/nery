@@ -1,9 +1,9 @@
 [package]
 name = "nery"
-version = "0.3.0"
-description = "Your offline memory assistant: search your screen and audio history, fully local."
+version = "0.4.0"
+description = "Your offline memory assistant: search your screen and audio history, local by default."
 authors = ["Juriste Alle"]
-license = "GPL-3.0-only"
+license-file = "../LICENSE"
 repository = "https://github.com/juralle/nery"
 edition = "2024"
 

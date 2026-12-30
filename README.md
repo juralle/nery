@@ -14,7 +14,7 @@ Audio capture uses one source at a time, microphone or system audio. You choose 
 
 ## So basically he is spying on me? What if my data leaks?
 
-Nery runs **on your own computer**. Screen capture, text recognition, speech-to-text and AI all happen locally, and your captures are never uploaded. The internet is used to download AI models and to activate and check your license.
+Nery runs **on your own computer**. Screen capture, text recognition, speech-to-text and AI happen locally by default. Your data is sent out only if you turn on optional cloud features or AI app access. The internet is also used to download AI models and to activate and check your license.
 
 Your history is **encrypted** in `%LOCALAPPDATA%\com.synapse.nery`: the database, screenshots and audio clips. The key only opens under your Windows account.
 
@@ -82,7 +82,7 @@ Download `Nery_0.3.0_x64-setup.exe` from the [Releases page](https://github.com/
 
 ## License
 
-Nery is a commercial application. The UI source code in this repository is provided for transparency and review only. All rights reserved. The local capture, OCR, speech-to-text, encryption, and AI backend are proprietary and not included in this repository.
+Nery is a commercial application. The source code is published for transparency and review only. All rights reserved. See [LICENSE](LICENSE).
 
 ## Feedback
 
