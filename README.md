@@ -29,16 +29,41 @@ You can also turn on **app lock** (Windows Hello or a Nery PIN), pause capture f
 ## What you can do
 
 - Search your screen and audio history by text, or describe it: "an article about solar panels"
-- **Ask Nery** a question and get an answer that points back to its sources
+- **Ask Nery** in saved conversations, with answers that point back to their sources
 - **Recap** your day: time per app, hour by hour summaries, meetings and conversations
 - Browse captures as a gallery or a timeline
 - Listen back to saved audio, and read or edit transcripts
-- Search images in a folder you already have, such as your Screenshots folder
+- Import a folder you already have, such as your Screenshots folder, from Settings
 - Capture multiple monitors
 - Control capture from the tray or the floating button
 - Auto-delete old captures (30 days by default, or keep them forever)
 
 To play audio back later, turn on **Keep audio clips** in Settings. It is off by default.
+
+## New in 0.4.0
+
+- A new classic design with a black background and a cleaner layout
+- Saved chat conversations in Ask Nery
+- Optional cloud AI with a Nery AI pass
+- Optional access for AI apps on your PC (MCP)
+- App lock no longer triggers when you minimize Nery or close it to the tray
+
+## Optional cloud AI
+
+A Nery AI pass is $5 for 30 days, with no auto-renewal. It needs the free trial or a Nery license. Message and usage limits reset every 5 hours. Each feature is off until you turn it on:
+
+| Feature | What is sent |
+|---|---|
+| Ask Nery | Your message, recent chat, matching text, window titles, web addresses and app activity |
+| Recaps | Text from your history |
+| Deep index | Screenshots, including anything private visible in them |
+| Audio transcription | Voice recordings, including other people's voices |
+
+Data goes to Nery's Cloudflare server and is processed by Google Gemini. If cloud AI is unavailable, Nery uses the AI on your PC.
+
+## AI app access
+
+Turn on **AI app access** in Settings to let AI apps such as Claude Desktop search your history through MCP. It is off by default and needs a token. Text returned to an app may be sent to that app's provider.
 
 ## Hotkeys
 
@@ -58,7 +83,7 @@ To play audio back later, turn on **Keep audio clips** in Settings. It is off by
 
 ## Install (Windows)
 
-Download `Nery_0.3.0_x64-setup.exe` from the [Releases page](https://github.com/juralle/nery/releases) and run it.
+Download `Nery_0.4.0_x64-setup.exe` from the [Releases page](https://github.com/juralle/nery/releases) and run it.
 
 - Windows may show "Windows protected your PC". Click **More info → Run anyway**.
 - On first launch Nery downloads its AI models (several GB, one time). The speech model downloads the first time you start Audio Capture.
